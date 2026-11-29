@@ -39,6 +39,7 @@ from .i18n import LANGUAGES, TranslationManager, localize_widget_tree, set_local
 from .theme_manager import ThemeManager
 from .battery_state_bridge import BatteryStateBridge
 from .process_cleanup_guard import ProcessGroupCleanupGuard
+from .single_instance import SingleInstance
 
 # ─── 项目路径 ──────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -78,7 +79,7 @@ _BATTERY_SERIAL_PREFIX = 'usb-1a86_USB_Single_Serial_'
 _BATTERY_SERIAL_PREFERRED = (
     f'{_BATTERY_SERIAL_BY_ID_DIR}/{_BATTERY_SERIAL_PREFIX}5B63036207-if00'
 )
-_CAMERA_CONFIG = os.path.expanduser('~/.openflex/cameras_config.yaml')
+_CAMERA_CONFIG = os.path.expanduser('~/openflex_all/openflex_ws/src/openflex_vla/config/cameras/cameras_config.yaml')
 _DEPLOYMENT_SCRIPT = os.path.join(
     _SRC_DIR, 'OpenFleX', 'install_openflex_drivers_and_build.sh'
 )
@@ -489,6 +490,7 @@ class MainWindow(QMainWindow):
         self._proc_camera: QProcess | None = None
         self._proc_camera_ros: QProcess | None = None
         self._proc_lidar: QProcess | None = None
+        self._owned_launchers: dict[QProcess, str] = {}
         self._start_sequence_after_can = False
         self._auto_start_vr_pending = False
         self._combined_start_active = False
@@ -513,27 +515,64 @@ class MainWindow(QMainWindow):
         self._startup_auth_callback = None
         callback(bool(authorized))
 
-    def _track_process_group(self, proc: QProcess):
+    def _start_owned_process(self, proc: QProcess, task: str, *command: str):
         guard = self._process_cleanup_guard
-        if guard is None:
-            return
-        registered_groups = set()
+        arguments = guard.command(task, command) if guard is not None else list(command)
+        self._owned_launchers[proc] = task
+        proc.finished.connect(lambda *_: self._owned_launchers.pop(proc, None))
+        proc.errorOccurred.connect(lambda error: self._forget_failed_launcher(proc, error))
+        proc.start('setsid', ['--wait', *arguments])
 
-        def register_group(*_args):
-            try:
-                pgid = int(proc.processId())
-            except (TypeError, ValueError):
+    def _forget_failed_launcher(self, proc, error):
+        if error == QProcess.FailedToStart:
+            self._owned_launchers.pop(proc, None)
+
+    def _owned_tasks(self):
+        guard = self._process_cleanup_guard
+        tasks = set(self._owned_launchers.values())
+        if guard is not None:
+            tasks.update(guard.active_tasks())
+        return tasks
+
+    @staticmethod
+    def _signal_launcher(proc, sig):
+        pid = proc.processId()
+        try:
+            if pid > 1 and os.getsid(pid) == pid:
+                os.killpg(pid, sig)
                 return
-            if pgid > 1 and pgid not in registered_groups and guard.register_process_group(pgid):
-                registered_groups.add(pgid)
-                proc.finished.connect(
-                    lambda *_finished, group_id=pgid, process_guard=guard:
-                        process_guard.unregister_process_group(group_id)
-                )
+        except OSError:
+            pass
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
 
-        proc.started.connect(register_group)
-        if proc.state() != QProcess.NotRunning:
-            register_group()
+    def _task_conflict(self, tasks):
+        active = self._owned_tasks().intersection(tasks)
+        if not active:
+            return ''
+        return '请先停止仍占用资源的任务：' + '、'.join(sorted(active))
+
+    def _external_ros_conflict(self, node_names):
+        try:
+            result = subprocess.run(
+                ['ros2', 'node', 'list', '--no-daemon', '--spin-time', '0.4'],
+                capture_output=True, text=True, timeout=2, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        occupied = sorted({name for name in result.stdout.splitlines()
+                           if name.rsplit('/', 1)[-1] in node_names})
+        return 'ROS 节点已在运行，请在原启动窗口停止：' + '、'.join(occupied) if occupied else ''
+
+    def _block_task(self, tasks, nodes=()):
+        error = self._task_conflict(tasks)
+        if not error and nodes:
+            error = self._external_ros_conflict(nodes)
+        if error:
+            self._log_err(error)
+        return bool(error)
 
     # ── UI 构建 ──────────────────────────────────────────────────
     def _build_ui(self):
@@ -727,6 +766,8 @@ class MainWindow(QMainWindow):
             button.setToolTip(label)
 
     def _navigation_launch_error(self):
+        if self._closing:
+            return '控制台正在退出。'
         processes = (
             self._proc_bringup, self._proc_vr, self._proc_video, self._proc_camera,
             self._proc_camera_ros, self._proc_lidar,
@@ -737,7 +778,12 @@ class MainWindow(QMainWindow):
             return self.translator.text('请等待 CAN 操作结束。')
         if self.deployment_runner and self.deployment_runner.is_running:
             return self.translator.text('请等待部署任务结束。')
-        return ''
+        return self._task_conflict({
+            '导航', '整机控制', 'VR 遥操作', '图传', '相机查看', '雷达查看',
+        }) or self._external_ros_conflict({
+            'controller_manager', 'rtabmap', 'livox_lidar_publisher',
+            'camera_rgb_node', 'pico_pose_bridge',
+        })
 
     def _build_navigation_page(self):
         try:
@@ -752,7 +798,7 @@ class MainWindow(QMainWindow):
         maps_root = Path(_WORKSPACE_DIR).resolve().parent / 'openflex_maps'
         self.navigation_page = NavigationPage(
             self, maps_root, self.translator.text, self._navigation_launch_error,
-            self._track_process_group, self._button)
+            self._start_owned_process, self._button)
         return self.navigation_page
 
     def _set_page(self, index: int):
@@ -2156,7 +2202,7 @@ class MainWindow(QMainWindow):
             )
         except Exception as exc:
             self._on_deployment_output(f'[启动失败] {exc}\n')
-            dialog.show_execution_result(False, -1)
+            dialog.show_execution_result(False, -1, str(exc))
 
     def _on_deployment_output(self, text: str):
         if (
@@ -2221,6 +2267,8 @@ class MainWindow(QMainWindow):
         return process is not None and process.state() != QProcess.NotRunning
 
     def _deployment_conflict_reason(self) -> str | None:
+        if self._closing:
+            return '控制台正在退出'
         if self._motor_maintenance_active():
             return '电机管理仍占用直接硬件连接，请先退出电机管理'
         process_labels = (
@@ -2234,7 +2282,9 @@ class MainWindow(QMainWindow):
         for process, reason in process_labels:
             if self._process_is_running(process):
                 return reason
-        return None
+        return self._task_conflict({
+            '导航', '整机控制', 'VR 遥操作', '图传', '相机查看', '雷达查看', '部署',
+        }) or None
 
     def _deployment_runtime_widgets(self):
         return (
@@ -2276,6 +2326,8 @@ class MainWindow(QMainWindow):
             self._deployment_locked_states = None
 
     def _deployment_blocks_action(self, action: str) -> bool:
+        if self._closing:
+            return True
         if self.deployment_runner and self.deployment_runner.is_running:
             self._log_err(f'部署任务运行期间不可{action}')
             return True
@@ -2846,6 +2898,8 @@ class MainWindow(QMainWindow):
         if self._proc_bringup and self._proc_bringup.state() != QProcess.NotRunning:
             self._log('整机控制已在运行中')
             return
+        if self._block_task({'导航', '整机控制'}, {'controller_manager', 'rtabmap'}):
+            return
 
         if self._motor_maintenance_active():
             self._log_err('整机控制启动已取消：电机管理仍有直接硬件连接，请先断开')
@@ -2936,18 +2990,19 @@ class MainWindow(QMainWindow):
             lambda code, status: self._on_privileged_helper_finished(proc, code, status)
         )
         self._proc_privileged_helper = proc
-        proc.start('setsid', ['--wait', 'bash', _PRIVILEGED_HELPER, '--broker'])
+        self._start_owned_process(proc, '权限助手', 'bash', _PRIVILEGED_HELPER, '--broker')
         if not proc.waitForStarted(5000):
             self._proc_privileged_helper = None
             self._battery_error_message = '权限助手启动失败'
             self._refresh_battery_view()
             self._start_battery_state_bridge()
             self._finish_startup_authorization(False)
-        else:
-            self._track_process_group(proc)
 
     def _start_battery_monitor(self, serial_port: str | None = None):
         if self._closing:
+            return
+        if '电池监控' in self._owned_tasks():
+            self._start_battery_state_bridge()
             return
         if self._proc_battery and self._proc_battery.state() != QProcess.NotRunning:
             self._start_battery_state_bridge()
@@ -2987,13 +3042,11 @@ class MainWindow(QMainWindow):
         )
         self._proc_battery = proc
         self._battery_stop_requested = False
-        proc.start('setsid', ['--wait', 'bash', '-c', cmd])
+        self._start_owned_process(proc, '电池监控', 'bash', '-c', cmd)
         if not proc.waitForStarted(5000):
             self._battery_error_message = '电池监控启动失败'
             self._refresh_battery_view()
             self._proc_battery = None
-        else:
-            self._track_process_group(proc)
         self._start_battery_state_bridge()
 
     def _stop_battery_monitor(self):
@@ -3115,6 +3168,8 @@ class MainWindow(QMainWindow):
         if self._proc_vr and self._proc_vr.state() != QProcess.NotRunning:
             self._log('VR 遥操作已在运行中')
             return
+        if self._block_task({'导航', 'VR 遥操作'}, {'pico_pose_bridge', 'rtabmap'}):
+            return
 
 
         if self._motor_maintenance_active():
@@ -3153,6 +3208,8 @@ class MainWindow(QMainWindow):
             return
         if self._proc_video and self._proc_video.state() != QProcess.NotRunning:
             self._log('图传已在运行中')
+            return
+        if self._block_task({'图传', '相机查看', '导航'}):
             return
 
         selected = {
@@ -3257,6 +3314,8 @@ class MainWindow(QMainWindow):
         if self._camera_process_running():
             self._log('已有 RealSense 查看器在运行；请先关闭其窗口')
             return
+        if self._block_task({'相机查看', '图传', '导航'}, {'rtabmap', 'd435'}):
+            return
         if not os.path.exists(_CAMERA_CONFIG):
             self._log_err(f'相机配置不存在: {_CAMERA_CONFIG}')
             return
@@ -3276,14 +3335,13 @@ class MainWindow(QMainWindow):
         proc.finished.connect(
             lambda code, status: self._on_camera_ros_finished(proc, code, status)
         )
-        proc.start('setsid', ['--wait', 'bash', '-c', cmd])
+        self._start_owned_process(proc, '相机查看', 'bash', '-c', cmd)
         if not proc.waitForStarted(5000):
             self._log_err('RealSense ROS2/RViz2 启动失败')
             self._sensor_log_err('RealSense ROS2/RViz2 启动失败')
             self._set_camera_buttons_enabled(True)
         else:
             self._proc_camera_ros = proc
-            self._track_process_group(proc)
             self._log_ok(f'RealSense ROS2/RViz2 已启动 (PID: {proc.processId()})')
             self._sensor_log(f'RealSense ROS2/RViz2 已启动 (PID: {proc.processId()})')
 
@@ -3304,6 +3362,8 @@ class MainWindow(QMainWindow):
         if self._camera_process_running():
             self._log('已有 RealSense 查看器在运行；请先关闭其窗口')
             return
+        if self._block_task({'相机查看', '图传', '导航'}, {'rtabmap', 'd435'}):
+            return
         viewer = _find_realsense_viewer()
         if not viewer or not os.path.isfile(viewer):
             self._log_err('RealSense Viewer 未找到；请确认已安装并在 PATH 或当前 ROS 环境中')
@@ -3319,7 +3379,7 @@ class MainWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(lambda: self._on_sensor_proc_output(proc))
         proc.finished.connect(lambda code, status: self._on_camera_finished(code, status))
 
-        proc.start('setsid', ['--wait', viewer])
+        self._start_owned_process(proc, '相机查看', viewer)
         if not proc.waitForStarted(5000):
             self._log_err('RealSense Viewer 启动失败')
             self._sensor_log_err('RealSense Viewer 启动失败')
@@ -3328,7 +3388,6 @@ class MainWindow(QMainWindow):
             self._log_ok('RealSense Viewer 已启动')
             self._sensor_log('RealSense Viewer 已启动')
             self._proc_camera = proc
-            self._track_process_group(proc)
 
     def _on_camera_finished(self, code, status):
         if code == 0:
@@ -3345,6 +3404,8 @@ class MainWindow(QMainWindow):
             return
         if self._proc_lidar and self._proc_lidar.state() != QProcess.NotRunning:
             self._log('Livox 激光雷达查看器已在运行中')
+            return
+        if self._block_task({'雷达查看', '导航'}, {'livox_lidar_publisher', 'rtabmap'}):
             return
 
         self._log('=' * 50)
@@ -3363,7 +3424,7 @@ class MainWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(lambda: self._on_sensor_proc_output(proc))
         proc.finished.connect(lambda code, status: self._on_lidar_finished(code, status))
 
-        proc.start('setsid', ['--wait', 'bash', '-c', cmd])
+        self._start_owned_process(proc, '雷达查看', 'bash', '-c', cmd)
         if not proc.waitForStarted(5000):
             self._log_err('Livox 激光雷达查看器启动失败')
             self._sensor_log_err('Livox 激光雷达查看器启动失败')
@@ -3373,7 +3434,6 @@ class MainWindow(QMainWindow):
             self._log_ok(f'Livox 激光雷达查看器已启动 (PID: {proc.processId()})')
             self._sensor_log(f'Livox 激光雷达查看器已启动 (PID: {proc.processId()})')
             self._proc_lidar = proc
-            self._track_process_group(proc)
 
     def _on_stop_lidar_viewer(self):
         if self._proc_lidar is None or self._proc_lidar.state() == QProcess.NotRunning:
@@ -3434,14 +3494,13 @@ class MainWindow(QMainWindow):
         btn_start.setEnabled(False)
         btn_stop.setEnabled(True)
 
-        proc.start('setsid', ['--wait', 'bash', '-c', cmd])
+        self._start_owned_process(proc, label, 'bash', '-c', cmd)
         if not proc.waitForStarted(5000):
             self._log_err(f'{label} 启动失败')
             dot.set_state('error')
             btn_start.setEnabled(True)
             btn_stop.setEnabled(False)
         else:
-            self._track_process_group(proc)
             self._log_ok(f'{label} 已启动 (PID: {proc.processId()})')
         return proc
 
@@ -3538,7 +3597,37 @@ class MainWindow(QMainWindow):
 
     # ── 窗口关闭 ─────────────────────────────────────────────────
     def closeEvent(self, event):
+        if self._closing:
+            event.ignore()
+            return
+        tasks = self._owned_tasks() - {'权限助手', '电池监控'}
+        if self.navigation_page is not None and self.navigation_page.busy:
+            tasks.add('导航')
+        if self.deployment_runner and self.deployment_runner.is_running:
+            tasks.add('部署')
+        for process, task in (
+            (self._proc_bringup, '整机控制'), (self._proc_vr, 'VR 遥操作'),
+            (self._proc_video, '图传'), (self._proc_camera, '相机查看'),
+            (self._proc_camera_ros, '相机查看'), (self._proc_lidar, '雷达查看'),
+        ):
+            if self._process_is_running(process):
+                tasks.add(task)
+        if tasks or self._active_privileged_action:
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle('关闭 OpenFlex 控制台')
+            dialog.setText('即将停止后台任务并退出。')
+            if tasks:
+                dialog.setInformativeText('、'.join(sorted(tasks)))
+            stop = dialog.addButton('停止任务并退出', QMessageBox.AcceptRole)
+            back = dialog.addButton('返回', QMessageBox.RejectRole)
+            dialog.setDefaultButton(back)
+            dialog.exec()
+            if dialog.clickedButton() != stop:
+                event.ignore()
+                return
         self._closing = True
+        self._auto_start_vr_pending = False
+        self._start_sequence_after_can = False
         self._battery_state_timer.stop()
         if self._process_cleanup_guard is not None:
             self._process_cleanup_guard.mark_stopping()
@@ -3548,6 +3637,8 @@ class MainWindow(QMainWindow):
                 self.deployment_runner.wait_for_finished()
         if self.navigation_page is not None:
             self.navigation_page.shutdown()
+        if self._process_is_running(self._proc_vr):
+            self._on_stop_vr()
         # 关窗前先同步失能底盘（controller_manager 还活着）
         if self._proc_bringup and self._proc_bringup.state() != QProcess.NotRunning:
             cmd = (
@@ -3562,12 +3653,12 @@ class MainWindow(QMainWindow):
                 pass
 
         processes = [
-            self._proc_privileged_helper,
             self._proc_battery,
-            self._proc_bringup,
             self._proc_vr,
+            self._proc_bringup,
             self._proc_video,
             self._proc_lidar,
+            self._proc_privileged_helper,
         ]
         for proc in processes:
             if proc and proc.state() != QProcess.NotRunning:
@@ -3577,14 +3668,7 @@ class MainWindow(QMainWindow):
                         proc.waitForBytesWritten(1000)
                         if proc.waitForFinished(3000):
                             continue
-                pid = proc.processId()
-                if pid:
-                    try:
-                        os.killpg(os.getpgid(pid), signal.SIGINT)
-                    except Exception:
-                        proc.kill()
-                else:
-                    proc.kill()
+                self._signal_launcher(proc, signal.SIGINT)
                 if not proc.waitForFinished(FORCE_STOP_TIMEOUT_MS):
                     self._force_kill(proc, '窗口关闭')
 
@@ -3601,8 +3685,29 @@ class MainWindow(QMainWindow):
                     self._force_stop_camera_process(proc, process_group)
         if self.motor_manager_adapter is not None:
             self.motor_manager_adapter.shutdown()
-        if self._process_cleanup_guard is not None:
-            self._process_cleanup_guard.cleanup_and_stop()
+        # A launcher can still be starting before its session record exists.
+        for proc in tuple(self._owned_launchers):
+            if self._process_is_running(proc):
+                self._signal_launcher(proc, signal.SIGINT)
+                if not proc.waitForFinished(500):
+                    self._signal_launcher(proc, signal.SIGKILL)
+                    proc.waitForFinished(500)
+        guard = self._process_cleanup_guard
+        launchers_running = any(self._process_is_running(proc) for proc in self._owned_launchers)
+        deployment_running = self.deployment_runner is not None and self.deployment_runner.is_running
+        if launchers_running or deployment_running or (guard is not None and not guard.cleanup_and_stop()):
+            tasks = self._owned_tasks()
+            if deployment_running:
+                tasks.add('部署')
+            if guard is not None:
+                guard.resume_heartbeat()
+            self._closing = False
+            self._battery_state_timer.start()
+            event.ignore()
+            message = '以下任务仍在运行，请重试关闭：' + '、'.join(sorted(tasks))
+            self._log_err(message)
+            QMessageBox.warning(self, '关闭未完成', message)
+            return
         event.accept()
 
 
@@ -3613,13 +3718,21 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     app.setQuitOnLastWindowClosed(False)
+    try:
+        instance = SingleInstance()
+        if not instance.acquire():
+            return 0
+    except OSError as error:
+        QMessageBox.critical(None, 'OpenFlex 启动失败', str(error))
+        return 1
     cleanup_guard = ProcessGroupCleanupGuard()
-    if not cleanup_guard.start():
+    if not cleanup_guard.start(instance.directory):
         QMessageBox.critical(
             None,
             'OpenFlex 启动失败',
             '进程卡死保护器无法启动，控制台未启动。请检查 Python 环境和临时目录权限后重试。',
         )
+        instance.close()
         return 1
     heartbeat_timer = QTimer(app)
     heartbeat_timer.setInterval(2000)
@@ -3630,8 +3743,20 @@ def main():
     atexit.register(cleanup_guard.cleanup_and_stop)
 
     splash = None
+    window = None
+
+    def activate_existing():
+        visible_window = window if window is not None and window.isVisible() else splash
+        if visible_window is not None and visible_window.isVisible():
+            if visible_window.isMinimized():
+                visible_window.showNormal()
+            visible_window.raise_()
+            visible_window.activateWindow()
+
+    instance.activation_requested.connect(activate_existing)
 
     def start_authorization():
+        nonlocal window
         window = MainWindow(settings=settings, process_cleanup_guard=cleanup_guard)
 
         def reveal_main_window(_authorized=False):
@@ -3659,8 +3784,12 @@ def main():
         app.quit()
 
     sys.excepthook = handle_uncaught_exception
-    sys.exit(app.exec())
+    try:
+        return app.exec()
+    finally:
+        cleanup_guard.cleanup_and_stop()
+        instance.close()
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

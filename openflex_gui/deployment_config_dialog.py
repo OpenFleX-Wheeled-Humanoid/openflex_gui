@@ -3,10 +3,10 @@ from __future__ import annotations
 import re
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QIntValidator
+from PySide6.QtGui import QGuiApplication, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QVBoxLayout,
+    QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout,
 )
 
 from .camera_detection import enumerate_realsense_serials
@@ -30,6 +30,7 @@ class DeploymentConfigDialog(QDialog):
             # standalone dialog deterministic for scripts and tests.
             self.translator.set_language("zh_CN", persist=False)
         self.stage = "config"
+        self._form = None
         self.validation_message = ""
         self._configuration = None
         self.vr_device = self.vr_connected = None
@@ -44,11 +45,33 @@ class DeploymentConfigDialog(QDialog):
         self.setObjectName("deploymentConfigDialog")
         self.setModal(True)
         self.setWindowTitle(self.translator.text(self._title_for_task()))
-        self.setMinimumSize(600, 430)
         self.resize(640, 500)
         self._build_shell()
         self._apply_dialog_style()
         self._render_stage("config")
+
+    def showEvent(self, event):
+        parent = self.parentWidget()
+        screen = parent.window().screen() if parent is not None else self.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(self.size().boundedTo(available.adjusted(12, 12, -12, -12).size()))
+            # Wayland positions top-level dialogs through the parent window.
+            if not QGuiApplication.platformName().startswith("wayland"):
+                frame = self.frameGeometry()
+                frame.moveCenter(available.center())
+                self.move(frame.topLeft())
+        super().showEvent(event)
+
+    def resizeEvent(self, event):
+        self._update_form_wrapping()
+        super().resizeEvent(event)
+
+    def _update_form_wrapping(self):
+        if self._form is not None:
+            policy = QFormLayout.RowWrapPolicy
+            row_wrap = policy.WrapAllRows if self.width() < 480 else policy.WrapLongRows
+            self._form.setRowWrapPolicy(row_wrap)
 
     def _build_shell(self):
         root = QVBoxLayout(self)
@@ -59,6 +82,7 @@ class DeploymentConfigDialog(QDialog):
         title_box = QVBoxLayout(); title_box.setSpacing(3)
         self.title_label = QLabel(self._title_for_task()); self.title_label.setObjectName("dialogTitle")
         self.subtitle_label = QLabel(self._subtitle_for_task()); self.subtitle_label.setObjectName("dialogSubtitle")
+        self.subtitle_label.setWordWrap(True)
         title_box.addWidget(self.title_label); title_box.addWidget(self.subtitle_label)
         header_layout.addLayout(title_box, 1)
         self.close_button = QPushButton("×"); self.close_button.setObjectName("dialogCloseButton"); self.close_button.setFixedSize(30, 30)
@@ -73,7 +97,13 @@ class DeploymentConfigDialog(QDialog):
 
         self.body = QFrame(); self.body.setObjectName("dialogBody")
         self.body_layout = QVBoxLayout(self.body); self.body_layout.setContentsMargins(24, 10, 24, 18); self.body_layout.setSpacing(12)
-        root.addWidget(self.body, 1)
+        self.body_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.body_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.body_scroll = QScrollArea()
+        self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setWidget(self.body)
+        root.addWidget(self.body_scroll, 1)
 
         footer = QFrame(); footer.setObjectName("dialogFooter")
         footer_layout = QHBoxLayout(footer); footer_layout.setContentsMargins(24, 14, 24, 20)
@@ -84,6 +114,7 @@ class DeploymentConfigDialog(QDialog):
 
     def _render_stage(self, stage: str):
         self.stage = stage
+        self._form = None
         self._clear_layout(self.body_layout)
         for step_id in ("config", "confirm", "running", "result"):
             label = self.findChild(QLabel, f"dialogStep_{step_id}")
@@ -100,6 +131,7 @@ class DeploymentConfigDialog(QDialog):
             self._render_result(); set_localized_text(self.back_button, "返回", self.translator); self.back_button.setEnabled(True); set_localized_text(self.next_button, "关闭", self.translator); self.next_button.setEnabled(True); self.next_button.setProperty("variant", "primary")
         self.next_button.style().unpolish(self.next_button); self.next_button.style().polish(self.next_button)
         localize_widget_tree(self, self.translator)
+        self.body_scroll.verticalScrollBar().setValue(0)
 
     @staticmethod
     def _clear_layout(layout):
@@ -114,14 +146,27 @@ class DeploymentConfigDialog(QDialog):
             elif child_layout is not None:
                 DeploymentConfigDialog._clear_layout(child_layout)
 
+    def _new_form(self):
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setVerticalSpacing(10)
+        self._form = form
+        self._update_form_wrapping()
+        return form
+
     def _render_config(self):
         if self.task_id == "vr":
-            self.vr_device = QComboBox(); self.vr_device.addItems(["Pico", "Quest"]); self.vr_connected = QCheckBox("我已使用 USB 3.0 线连接主机与 VR 设备")
-            form = QFormLayout(); form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow); form.addRow("VR 设备", self.vr_device); form.addRow("连接状态", self.vr_connected); self.body_layout.addLayout(form); self._add_notice("安装前会自动检查 ADB；如果未安装，会通过系统权限安装。")
+            self.vr_device = QComboBox(); self.vr_device.addItems(["Pico", "Quest"]); self.vr_connected = QCheckBox("已通过 USB 3.0 连接头显")
+            form = self._new_form(); form.addRow("VR 设备", self.vr_device); form.addRow("连接状态", self.vr_connected); self.body_layout.addLayout(form); self._add_notice("安装前会自动检查 ADB；如果未安装，会通过系统权限安装。")
         elif self.task_id == "camera":
-            self.camera_fields = {}; form = QFormLayout(); form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+            self.camera_fields = {}; form = self._new_form()
             for key, label in (("right_wrist", "右腕相机 ID"), ("left_wrist", "左腕相机 ID"), ("head", "头部相机 ID"), ("base", "底盘相机 ID")):
-                field = QComboBox(); field.addItem("保持当前配置", ""); self.camera_fields[key] = field; form.addRow(label, field)
+                field = QComboBox()
+                field.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                field.setMinimumContentsLength(12)
+                field.addItem("保持当前配置", "")
+                self.camera_fields[key] = field
+                form.addRow(label, field)
             self.body_layout.addLayout(form)
             action_row = QHBoxLayout()
             self.camera_refresh_button = QPushButton("刷新相机 ID")
@@ -129,6 +174,7 @@ class DeploymentConfigDialog(QDialog):
             self.camera_refresh_button.clicked.connect(self._refresh_camera_choices)
             self.camera_detection_status = QLabel()
             self.camera_detection_status.setObjectName("dialogCameraStatus")
+            self.camera_detection_status.setWordWrap(True)
             action_row.addWidget(self.camera_refresh_button)
             action_row.addWidget(self.camera_detection_status, 1)
             self.body_layout.addLayout(action_row)
@@ -136,11 +182,13 @@ class DeploymentConfigDialog(QDialog):
             self._add_notice("保存到 .openflex 后，会把相机 SN 覆写到各功能包自己的参数，并自动全量编译工作空间（耗时较长）；编译完成后重启对应功能生效。导航直接读取 .openflex。")
         elif self.task_id == "lidar":
             self.network_ready = QCheckBox("我已完成主机网口的手动配置"); self.host_ip_last = self._suffix_field(); self.host_ip_last.setPlaceholderText("例如 50"); self.lidar_sn_last = QLineEdit(); self.lidar_sn_last.setPlaceholderText("完整 SN 或末两位，例如 73")
-            form = QFormLayout(); form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow); form.addRow("网口状态", self.network_ready); form.addRow("主机 IP 尾段", self.host_ip_last); form.addRow("雷达 SN（完整或末两位）", self.lidar_sn_last); self.body_layout.addLayout(form); self._add_notice("请先在系统网络设置中完成网口配置，再继续执行。", "warning")
+            form = self._new_form(); form.addRow("网口状态", self.network_ready); form.addRow("主机 IP 尾段", self.host_ip_last); form.addRow("雷达 SN（完整或末两位）", self.lidar_sn_last); self.body_layout.addLayout(form); self._add_notice("请先在系统网络设置中完成网口配置，再继续执行。", "warning")
             self._add_notice("输入完整 SN 可保存雷达身份；仅填末两位只设置 IP。")
             self._add_notice("保存到 .openflex 后，会把雷达 IP 覆写到各功能包自己的参数，并自动全量编译工作空间（耗时较长）；编译完成后重启对应功能生效。导航直接读取 .openflex。")
         elif self.task_id == "kcan":
-            self.kcan_remove_pcan = QCheckBox("卸载现有 PCAN 驱动，避免与 KCAN 冲突"); self.body_layout.addWidget(self.kcan_remove_pcan); self._add_notice("只有确认存在 PCAN 驱动冲突时才选择此项。", "warning")
+            self.kcan_remove_pcan = QCheckBox("卸载现有 PCAN 驱动")
+            self.body_layout.addWidget(self.kcan_remove_pcan)
+            self._add_notice("只有确认存在 PCAN 驱动冲突时才选择此项。", "warning")
         else:
             self._add_notice(self._task_note()); self._add_summary("执行模式", "直接执行"); self._add_summary("工作空间", "当前 OpenFlex 工作空间")
 
@@ -149,7 +197,11 @@ class DeploymentConfigDialog(QDialog):
 
     def _render_running(self):
         self._add_notice(f"正在执行 {self._title_for_task()}，日志会持续显示在部署中心。"); progress = QLabel("正在处理任务步骤"); progress.setObjectName("dialogProgress"); self.body_layout.addWidget(progress)
-        self.execution_log = QLabel("开始执行任务\n检查工作空间\n运行安装脚本\n等待下一步输出…"); self.execution_log.setObjectName("dialogExecutionLog"); self.execution_log.setWordWrap(True); self.body_layout.addWidget(self.execution_log)
+        self.execution_log = QPlainTextEdit("开始执行任务\n检查工作空间\n运行安装脚本\n等待下一步输出…")
+        self.execution_log.setObjectName("dialogExecutionLog")
+        self.execution_log.setReadOnly(True)
+        self.execution_log.setFixedHeight(150)
+        self.body_layout.addWidget(self.execution_log)
 
     def _render_result(self):
         success = getattr(self, "_execution_success", False); exit_code = getattr(self, "_exit_code", -1); message = "执行成功" if success else "执行失败"
@@ -157,14 +209,22 @@ class DeploymentConfigDialog(QDialog):
             message = "下载与更新完成" if success else "下载与更新失败"
         self.result_message = QLabel(f"{message}，退出码为 {exit_code}。"); self.result_message.setObjectName("dialogResultMessage"); self.body_layout.addWidget(self.result_message)
         detail = getattr(self, "_result_detail", "").strip()
-        self.result_detail = QLabel(detail if detail else ("任务已完成。" if success else "请查看部署日志获取详细错误信息。")); self.result_detail.setObjectName("dialogResultDetail"); self.result_detail.setWordWrap(True); self.body_layout.addWidget(self.result_detail)
+        if detail:
+            self.result_detail = QPlainTextEdit(detail)
+            self.result_detail.setReadOnly(True)
+            self.result_detail.setFixedHeight(112)
+        else:
+            self.result_detail = QLabel("任务已完成。" if success else "请查看部署日志获取详细错误信息。")
+            self.result_detail.setWordWrap(True)
+        self.result_detail.setObjectName("dialogResultDetail")
+        self.body_layout.addWidget(self.result_detail)
         self._add_summary("任务", self._title_for_task()); self._add_summary("状态", message); self._add_summary("退出码", str(exit_code))
 
     def _add_notice(self, text: str, kind: str = "info"):
         notice = QLabel(text); notice.setObjectName("dialogNotice"); notice.setProperty("kind", kind); notice.setWordWrap(True); self.body_layout.addWidget(notice)
 
     def _add_summary(self, label: str, value: str):
-        row = QFrame(); row.setObjectName("dialogSummaryRow"); layout = QHBoxLayout(row); layout.setContentsMargins(12, 8, 12, 8); key = QLabel(label); key.setObjectName("dialogSummaryLabel"); val = QLabel(value); val.setObjectName("dialogSummaryValue"); val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter); layout.addWidget(key); layout.addWidget(val, 1); self.body_layout.addWidget(row)
+        row = QFrame(); row.setObjectName("dialogSummaryRow"); layout = QHBoxLayout(row); layout.setContentsMargins(12, 8, 12, 8); key = QLabel(label); key.setObjectName("dialogSummaryLabel"); val = QLabel(value); val.setObjectName("dialogSummaryValue"); val.setWordWrap(True); val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter); layout.addWidget(key); layout.addWidget(val, 1); self.body_layout.addWidget(row)
 
     def show_sudo_prompt(self):
         if self.stage != "running": self._render_stage("running")
@@ -178,8 +238,8 @@ class DeploymentConfigDialog(QDialog):
         self.sudo_password_submitted.emit(password); self.sudo_password_field.clear(); self.sudo_password_field.setEnabled(False); self.sudo_submit_button.setEnabled(False)
 
     def update_execution_output(self, text: str):
-        if hasattr(self, "execution_log"):
-            self.execution_log.setText(text[-4000:])
+        if self.stage == "running":
+            self.execution_log.setPlainText(text[-4000:])
 
     def show_execution_result(self, success: bool, exit_code: int, detail: str = ""):
         self._execution_success = success; self._exit_code = exit_code; self._result_detail = detail; self._render_stage("result")
@@ -190,7 +250,8 @@ class DeploymentConfigDialog(QDialog):
             if configuration is None: self._add_notice(self.validation_message, "error"); return
             self._configuration = configuration; self._render_stage("confirm")
         elif self.stage == "confirm":
-            self.configuration_ready.emit(self._configuration or {"input_lines": []}); self._render_stage("running")
+            self._render_stage("running")
+            self.configuration_ready.emit(self._configuration or {"input_lines": []})
         elif self.stage == "running": self.cancel_execution.emit()
         else: self.accept()
 
@@ -288,7 +349,7 @@ class DeploymentConfigDialog(QDialog):
             QFrame#dialogFooter { border-top: 1px solid #dbe3e8; border-bottom: 0; }
             QLabel#dialogTitle { color: #17232b; font-size: 20px; font-weight: 700; }
             QLabel#dialogSubtitle { color: #6b7881; font-size: 12px; }
-            QPushButton#dialogCloseButton { background: transparent; border: 0; color: #6b7881; font-size: 22px; }
+            QPushButton#dialogCloseButton { background: transparent; border: 0; padding: 0; min-height: 0; color: #6b7881; font-size: 22px; }
             QLabel[objectName^="dialogStep"] { color: #9ba8ae; font-size: 11px; padding: 5px 0; border-bottom: 2px solid #dbe3e8; }
             QLabel[objectName^="dialogStep"][state="active"] { color: #0d7a78; font-weight: 700; border-bottom-color: #0d7a78; }
             QLabel[objectName^="dialogStep"][state="done"] { color: #0d7a78; border-bottom-color: #83c9c3; }
@@ -300,7 +361,8 @@ class DeploymentConfigDialog(QDialog):
             QLabel#dialogSummaryLabel { color: #6b7881; }
             QLabel#dialogSummaryValue { color: #17232b; font-weight: 600; }
             QLabel#dialogProgress { color: #0d7a78; font-weight: 700; padding: 11px 0; border-bottom: 6px solid #dcebea; }
-            QLabel#dialogExecutionLog { background: #142831; color: #d4e5e5; padding: 13px; border-radius: 6px; }
+            QPlainTextEdit#dialogExecutionLog { background: #142831; color: #d4e5e5; padding: 10px; border: 0; border-radius: 6px; }
+            QPlainTextEdit#dialogResultDetail { background: #f8fafb; color: #17232b; border: 1px solid #dbe3e8; border-radius: 6px; }
             QLabel#dialogResultMessage { color: #368862; font-size: 14px; font-weight: 700; }
             QLineEdit, QComboBox { min-height: 34px; padding: 0 9px; border: 1px solid #c7d2d9; border-radius: 6px; background: #ffffff; color: #17232b; }
             QCheckBox { color: #455761; spacing: 8px; }

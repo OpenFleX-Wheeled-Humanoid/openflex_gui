@@ -5,6 +5,11 @@ import shlex
 import signal
 import subprocess
 
+if __package__:
+    from .process_cleanup_guard import managed_command, register_group_file
+else:
+    from process_cleanup_guard import managed_command, register_group_file
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -24,9 +29,12 @@ def main() -> int:
         return 2
 
     print("[部署] 正在启动安装任务，请在此终端完成授权或交互操作。", flush=True)
-    command = shlex.join(args.installer_args)
+    command = args.installer_args
+    if args.registry_dir:
+        # The shell attached to script(1)'s PTY starts its own session.
+        command = managed_command(args.registry_dir, "部署", command)
     child = subprocess.Popen(
-        ["/usr/bin/script", "-qefc", command, str(output_path)],
+        ["/usr/bin/script", "-qefc", shlex.join(command), str(output_path)],
         cwd=os.environ.get("OPENFLEX_WORKSPACE", None),
         start_new_session=True,
         stdout=subprocess.DEVNULL,
@@ -34,11 +42,7 @@ def main() -> int:
     )
     pid_path.write_text(f"{child.pid}\n", encoding="ascii")
     if args.registry_dir:
-        try:
-            from .process_cleanup_guard import register_group_file
-        except ImportError:
-            from process_cleanup_guard import register_group_file
-        register_group_file(args.registry_dir, child.pid)
+            register_group_file(args.registry_dir, child.pid, "部署")
     try:
         code = child.wait()
     except KeyboardInterrupt:
@@ -49,12 +53,6 @@ def main() -> int:
         code = child.wait()
     finally:
         pid_path.unlink(missing_ok=True)
-        if args.registry_dir:
-            try:
-                from .process_cleanup_guard import unregister_group_file
-            except ImportError:
-                from process_cleanup_guard import unregister_group_file
-            unregister_group_file(args.registry_dir, child.pid)
     temporary_status = status_path.with_suffix(".tmp")
     temporary_status.write_text(f"{code}\n", encoding="ascii")
     temporary_status.replace(status_path)

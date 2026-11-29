@@ -17,27 +17,31 @@ SHUTDOWN_HEARTBEAT_TIMEOUT_SECONDS = 90.0
 WATCH_INTERVAL_SECONDS = 0.5
 
 
-def process_start_time(pid: int) -> str | None:
-    """Return Linux /proc start ticks, which protect against PID reuse."""
+def _process_fields(pid: int) -> list[str]:
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         fields = stat[stat.rfind(")") + 2 :].split()
-        return fields[19]
-    except (OSError, IndexError):
-        return None
+        return fields
+    except OSError:
+        return []
+
+
+def process_start_time(pid: int) -> str | None:
+    fields = _process_fields(pid)
+    return fields[19] if len(fields) > 19 else None
 
 
 def _group_file(runtime_dir: str | Path, pgid: int) -> Path:
     return Path(runtime_dir) / f"group-{int(pgid)}.json"
 
 
-def register_group_file(runtime_dir: str | Path, pgid: int) -> bool:
+def register_group_file(runtime_dir: str | Path, pgid: int, task: str = "") -> bool:
     """Publish one session leader for the detached crash watcher."""
     pgid = int(pgid)
     if pgid <= 1:
         return False
     try:
-        if os.getpgid(pgid) != pgid:
+        if os.getsid(pgid) != pgid:
             return False
     except (ProcessLookupError, PermissionError, OSError):
         return False
@@ -51,7 +55,7 @@ def register_group_file(runtime_dir: str | Path, pgid: int) -> bool:
     fd, temporary = tempfile.mkstemp(prefix=".group-", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="ascii") as stream:
-            json.dump({"pgid": pgid, "start_time": start_time}, stream)
+            json.dump({"pgid": pgid, "start_time": start_time, "task": task}, stream)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, target)
@@ -71,7 +75,11 @@ def unregister_group_file(runtime_dir: str | Path, pgid: int) -> None:
 
 
 def registered_process_groups(runtime_dir: str | Path) -> list[int]:
-    groups = []
+    return list(_registered_sessions(runtime_dir))
+
+
+def _registered_sessions(runtime_dir: str | Path) -> dict[int, str]:
+    sessions = {}
     directory = Path(runtime_dir)
     try:
         records = directory.glob("group-*.json")
@@ -81,57 +89,50 @@ def registered_process_groups(runtime_dir: str | Path) -> list[int]:
                 pgid = int(data["pgid"])
                 current_start = process_start_time(pgid)
                 if current_start is not None:
-                    if current_start != data["start_time"] or os.getpgid(pgid) != pgid:
+                    if current_start != data["start_time"]:
                         record.unlink(missing_ok=True)
                         continue
-                elif not _group_exists(pgid):
+                if not _session_groups(pgid):
                     record.unlink(missing_ok=True)
                     continue
-                groups.append(pgid)
+                sessions[pgid] = data.get("task", "")
             except (OSError, ValueError, KeyError, TypeError, ProcessLookupError):
                 record.unlink(missing_ok=True)
     except OSError:
-        return []
+        return {}
+    return sessions
+
+
+def _session_groups(session: int) -> set[int]:
+    groups = set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdecimal():
+            fields = _process_fields(int(entry.name))
+            if len(fields) > 3 and fields[0] not in ("Z", "X") and fields[3] == str(session):
+                groups.add(int(fields[2]))
     return groups
 
 
-def _group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except PermissionError:
-        return True
-    except (ProcessLookupError, OSError):
-        return False
-
-
-def cleanup_process_groups(runtime_dir: str | Path, grace_seconds: float = 1.5) -> None:
-    groups = registered_process_groups(runtime_dir)
-    for pgid in groups:
-        try:
-            os.killpg(pgid, signal.SIGINT)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        if not any(_group_exists(pgid) for pgid in groups):
-            break
-        time.sleep(0.1)
-
-    for pgid in groups:
-        if _group_exists(pgid):
+def signal_tasks(runtime_dir, sig, tasks=None) -> None:
+    for session, task in _registered_sessions(runtime_dir).items():
+        if tasks is not None and task not in tasks:
+            continue
+        for group in _session_groups(session):
             try:
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
+                os.killpg(group, sig)
+            except OSError:
                 pass
-    time.sleep(0.2)
-    for pgid in groups:
-        if _group_exists(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+
+
+def cleanup_process_groups(runtime_dir: str | Path, grace_seconds: float = 1.5) -> bool:
+    for sig, wait in ((signal.SIGINT, grace_seconds), (signal.SIGTERM, 0.5), (signal.SIGKILL, 0.5)):
+        signal_tasks(runtime_dir, sig)
+        deadline = time.monotonic() + wait
+        while registered_process_groups(runtime_dir) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not registered_process_groups(runtime_dir):
+            return True
+    return False
 
 
 def _parent_matches(pid: int, start_time: str) -> bool:
@@ -156,8 +157,8 @@ def _watch_parent(pid: int, start_time: str, runtime_dir: str) -> int:
     signal.signal(signal.SIGINT, stop_watching)
     while not stopping:
         if not _parent_matches(pid, start_time):
-            cleanup_process_groups(runtime_dir)
-            shutil.rmtree(runtime_dir, ignore_errors=True)
+            if cleanup_process_groups(runtime_dir):
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             return 0
 
         is_shutting_down = (Path(runtime_dir) / "stopping").exists()
@@ -171,8 +172,8 @@ def _watch_parent(pid: int, start_time: str, runtime_dir: str) -> int:
                     os.kill(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
-            cleanup_process_groups(runtime_dir)
-            shutil.rmtree(runtime_dir, ignore_errors=True)
+            if cleanup_process_groups(runtime_dir):
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             return 1
         time.sleep(WATCH_INTERVAL_SECONDS)
     return 0
@@ -185,7 +186,7 @@ class ProcessGroupCleanupGuard:
         self.runtime_dir: str | None = None
         self._watcher: subprocess.Popen | None = None
 
-    def start(self) -> bool:
+    def start(self, instance_dir=None) -> bool:
         if self._watcher is not None:
             return True
         parent_start = process_start_time(os.getpid())
@@ -194,6 +195,12 @@ class ProcessGroupCleanupGuard:
         runtime_root = os.environ.get("XDG_RUNTIME_DIR")
         if not runtime_root or not os.path.isdir(runtime_root) or not os.access(runtime_root, os.W_OK):
             runtime_root = tempfile.gettempdir()
+        if instance_dir is not None:
+            runtime_root = instance_dir
+            for old in Path(instance_dir).glob("openflex-gui-*"):
+                if not cleanup_process_groups(old):
+                    return False
+                shutil.rmtree(old, ignore_errors=True)
         self.runtime_dir = tempfile.mkdtemp(prefix="openflex-gui-", dir=runtime_root)
         os.chmod(self.runtime_dir, 0o700)
         Path(self.runtime_dir, "heartbeat").touch()
@@ -237,15 +244,33 @@ class ProcessGroupCleanupGuard:
             except OSError:
                 pass
 
-    def unregister_process_group(self, pgid: int) -> None:
+    def resume_heartbeat(self) -> None:
         if self.runtime_dir:
+            Path(self.runtime_dir, "stopping").unlink(missing_ok=True)
+            self.touch_heartbeat()
+
+    def unregister_process_group(self, pgid: int) -> None:
+        if self.runtime_dir and not _session_groups(pgid):
             unregister_group_file(self.runtime_dir, pgid)
 
-    def cleanup_and_stop(self) -> None:
+    def active_tasks(self) -> set[str]:
+        return set(_registered_sessions(self.runtime_dir).values()) if self.runtime_dir else set()
+
+    def command(self, task, arguments):
+        if self.runtime_dir:
+            return managed_command(self.runtime_dir, task, arguments)
+        return list(arguments)
+
+    def signal_task(self, task, sig):
+        if self.runtime_dir:
+            signal_tasks(self.runtime_dir, sig, {task})
+
+    def cleanup_and_stop(self) -> bool:
         runtime_dir = self.runtime_dir
         watcher = self._watcher
-        if runtime_dir:
-            cleanup_process_groups(runtime_dir)
+        if runtime_dir and not cleanup_process_groups(runtime_dir):
+            self.resume_heartbeat()
+            return False
         if watcher is not None and watcher.poll() is None:
             watcher.terminate()
             try:
@@ -265,9 +290,20 @@ class ProcessGroupCleanupGuard:
                 pass
         self._watcher = None
         self.runtime_dir = None
+        return True
+
+
+def managed_command(runtime_dir, task, arguments):
+    return [sys.executable, str(Path(__file__).resolve()), "--run", str(runtime_dir), task, *arguments]
 
 
 def main() -> int:
+    if len(sys.argv) >= 5 and sys.argv[1] == "--run":
+        runtime_dir, task, command, *arguments = sys.argv[2:]
+        if not register_group_file(runtime_dir, os.getsid(0), task):
+            print(f"Could not register OpenFlex task {task}", file=sys.stderr)
+            return 1
+        os.execvp(command, [command, *arguments])
     if len(sys.argv) != 5 or sys.argv[1] != "--watch":
         return 64
     return _watch_parent(int(sys.argv[2]), sys.argv[3], sys.argv[4])

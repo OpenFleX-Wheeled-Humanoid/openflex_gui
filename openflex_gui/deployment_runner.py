@@ -104,7 +104,6 @@ class DeploymentRunner(QObject):
         self._cancel_process_group = None
         self._output_tail = ""
         self._process_cleanup_guard = None
-        self._registered_process_groups: set[int] = set()
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(150)
         self._poll_timer.timeout.connect(self._poll_terminal_log)
@@ -119,26 +118,6 @@ class DeploymentRunner(QObject):
 
     def set_process_cleanup_guard(self, guard) -> None:
         self._process_cleanup_guard = guard
-
-    def _register_group(self, pgid: int) -> None:
-        guard = self._process_cleanup_guard
-        if guard is not None and guard.register_process_group(pgid):
-            self._registered_process_groups.add(pgid)
-
-    def _unregister_groups(self) -> None:
-        guard = self._process_cleanup_guard
-        if guard is not None:
-            for pgid in self._registered_process_groups:
-                guard.unregister_process_group(pgid)
-        self._registered_process_groups.clear()
-
-    def _on_process_started(self) -> None:
-        process = self._process
-        if process is not None:
-            try:
-                self._register_group(int(process.processId()))
-            except (TypeError, ValueError):
-                pass
 
     def start(
         self,
@@ -162,9 +141,6 @@ class DeploymentRunner(QObject):
         self._cancel_process_group = None
         self._process = self._process_factory()
         self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        started = getattr(self._process, "started", None)
-        if hasattr(started, "connect"):
-            started.connect(self._on_process_started)
         terminal_required = self.builder.requires_terminal(task_id, dry_run=dry_run)
         if not terminal_required:
             self._process.readyReadStandardOutput.connect(self._read_direct_output)
@@ -186,8 +162,13 @@ class DeploymentRunner(QObject):
         self.state_changed.emit("running")
 
     def _start_direct(self, command: list[str]) -> None:
+        self._start_process(command)
+
+    def _start_process(self, command: list[str]) -> None:
+        guard = self._process_cleanup_guard
+        arguments = guard.command("部署", command) if guard is not None else command
         self._process.setProgram("/usr/bin/setsid")
-        self._process.setArguments(command)
+        self._process.setArguments(["--wait", *arguments])
         self._process.start()
 
     def _start_terminal(self, command: list[str], environment: QProcessEnvironment) -> None:
@@ -202,9 +183,7 @@ class DeploymentRunner(QObject):
         ]
         if self._process_cleanup_guard and self._process_cleanup_guard.runtime_dir:
             arguments[1:1] = ["--registry-dir", self._process_cleanup_guard.runtime_dir]
-        self._process.setProgram("/usr/bin/setsid")
-        self._process.setArguments(["--wait", "/usr/bin/python3", *arguments])
-        self._process.start()
+        self._start_process(["/usr/bin/python3", *arguments])
         self._poll_timer.start()
 
     def send_input(self, text: str) -> None:
@@ -261,7 +240,6 @@ class DeploymentRunner(QObject):
             return
         self._poll_terminal_log()
         task_id = self._active_task
-        self._unregister_groups()
         if self._temporary_dir:
             status_path = self._temporary_dir / "exit.status"
             if status_path.exists():
@@ -328,6 +306,8 @@ class DeploymentRunner(QObject):
             return
         state = process.state() if hasattr(process, "state") else QProcess.ProcessState.Running
         if state != QProcess.ProcessState.NotRunning:
+            if self._process_cleanup_guard is not None:
+                self._process_cleanup_guard.signal_task("部署", signal.SIGKILL)
             if self._cancel_process_group:
                 try:
                     os.killpg(self._cancel_process_group, signal.SIGKILL)

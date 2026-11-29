@@ -404,13 +404,13 @@ class MapWorkspaceScroll(QScrollArea):
 class NavigationPage(QWidget):
     STOP_TIMEOUT_MS = 10000
 
-    def __init__(self, parent, maps_root, translate, launch_error, track_group, make_button):
+    def __init__(self, parent, maps_root, translate, launch_error, start_process, make_button):
         super().__init__(parent)
         self.setObjectName('navigationPage')
         self.maps_root = Path(maps_root)
         self._text = translate
         self._launch_error = launch_error
-        self._track_group = track_group
+        self._start_process = start_process
         self._proc = None
         self._stage = None
         self._stopping = False
@@ -849,11 +849,10 @@ class NavigationPage(QWidget):
         proc.finished.connect(lambda code, status: self._finished(proc, code, status))
         proc.errorOccurred.connect(lambda error: self._error(proc, error))
         proc.started.connect(lambda: proc.setProperty('openflexProcessGroup', proc.processId()))
-        self._track_group(proc)
         text = '建图完成后点击停止，显示地图预览。' if stage == 'mapping' else '正在运行。'
         self.status.setText(self._text(text))
         self._sync()
-        proc.start('setsid', ['--wait', *command])
+        self._start_process(proc, '导航', *command)
 
     def _read_log(self, proc, *, final=False):
         if self._proc is proc:
