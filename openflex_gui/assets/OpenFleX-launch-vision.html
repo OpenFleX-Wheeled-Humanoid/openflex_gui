@@ -1,0 +1,414 @@
+<title>OpenFleX Vision</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<style>
+/* Layout: one 16:9 canvas film seen through the robot's depth camera; theme-aware player chrome beneath */
+:root{
+  /* film — identical in both themes; read by the canvas renderer */
+  --film-bg-hi:#121319;
+  --film-bg-lo:#040507;
+  --film-ink:#ECEDF1;
+  --film-alu-lo:#AEB2BC;
+  --film-violet:#9D7CFF;
+  --film-violet-hi:#D3C4FF;
+  --film-far:#4A5068;
+  /* chrome */
+  --bg:#EEEEF2;
+  --fg:#16161D;
+  --muted:#5E5F6E;
+  --line:#CFCFD9;
+  --control:#FFFFFF;
+  --accent:#6A44E8;
+  --display:"DejaVu Sans","Liberation Sans",Arial,system-ui,sans-serif;
+  --mono:"DejaVu Sans Mono","Liberation Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0C0C11; --fg:#E8E8EE; --muted:#9A9AAD; --line:#2A2A36; --control:#16161E; --accent:#A88EFF;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0C0C11; --fg:#E8E8EE; --muted:#9A9AAD; --line:#2A2A36; --control:#16161E; --accent:#A88EFF;
+  color-scheme:dark;
+}
+body{background:var(--bg);color:var(--fg);font-family:var(--display)}
+.page{
+  max-width:1200px;margin:0 auto;display:grid;gap:14px;
+  padding-block:28px 40px;
+  padding-left:max(16px, env(safe-area-inset-left, 0px));
+  padding-right:max(16px, env(safe-area-inset-right, 0px));
+}
+.head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 16px}
+.head h1{margin:0;font-size:22px;font-weight:700;font-stretch:112.5%;letter-spacing:-.005em}
+.meta{font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+
+.frame{display:grid;place-items:center;background:var(--film-bg-lo);border-radius:6px;overflow:hidden}
+.frame:fullscreen{width:100vw;height:100vh;border-radius:0}
+.frame:fullscreen .stage{width:min(100vw, 177.78vh)}
+.stage{position:relative;width:100%;max-width:100%;aspect-ratio:16/9;background:var(--film-bg-lo)}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+
+body.splash-mode{margin:0;overflow:hidden;background:var(--film-bg-lo)}
+body.splash-mode .page{display:block;max-width:none;padding:0}
+body.splash-mode .head,body.splash-mode .controls,body.splash-mode .hint{display:none}
+body.splash-mode .frame{width:100vw;height:100vh;border-radius:0}
+body.splash-mode .stage{width:min(100vw,177.78vh);height:min(100vh,56.25vw)}
+
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+button,.toggle{
+  font:500 13px/1 var(--mono);color:var(--fg);background:var(--control);
+  border:1px solid var(--line);border-radius:4px;padding:9px 14px;cursor:pointer;
+}
+button:hover,.toggle:hover{border-color:var(--muted)}
+button:focus-visible,#scrub:focus-visible,#loop:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#play{min-width:76px}
+#scrub{flex:1 1 220px;min-width:0;accent-color:var(--accent)}
+.tc{font:500 13px/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--muted);letter-spacing:.02em}
+.toggle{display:inline-flex;align-items:center;gap:8px}
+#loop{margin:0;accent-color:var(--accent)}
+.hint{margin:0;font-size:14px;color:var(--muted);max-width:65ch}
+</style>
+
+<div class="page">
+  <div class="head">
+    <h1>OpenFleX</h1>
+    <span class="meta">Launch animation · Robot vision · 16:9 · 4.4 s · 30 fps</span>
+  </div>
+
+  <div class="frame" id="frame">
+    <div class="stage" id="stage">
+      <canvas id="film" role="img" aria-label="OpenFleX launch animation seen through the robot's depth camera: thousands of depth points fly in from beyond the edges of the frame and land like a projected pattern, building the OpenFleX wordmark; a scan line sweeps across and locks the points into solid letters, and the X lights violet."></canvas>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button id="play" type="button">Play</button>
+    <button id="replay" type="button">Replay</button>
+    <input id="scrub" type="range" min="0" max="4.4" step="0.0333" value="0" aria-label="Scrub timeline">
+    <span class="tc" id="tc">00:00:00 / 00:04:12</span>
+    <label class="toggle"><input id="loop" type="checkbox"> Loop</label>
+    <button id="fs" type="button">Full screen</button>
+  </div>
+  <p class="hint">Space plays and pauses. The last frame holds still so the app can fade in over it.</p>
+</div>
+
+<script>
+(() => {
+  if (new URLSearchParams(location.search).get('mode') === 'splash') {
+    document.body.classList.add('splash-mode');
+  }
+  const T = 4.4, FPS = 30, VW = 1600, VH = 900;
+  const $ = s => document.querySelector(s);
+  const stage = $('#stage'), frameEl = $('#frame'), canvas = $('#film');
+  const ctx = canvas.getContext('2d');
+  const layer = document.createElement('canvas'), lctx = layer.getContext('2d');
+  const playBtn = $('#play'), scrub = $('#scrub'), tc = $('#tc'), loopBox = $('#loop'), fsBtn = $('#fs');
+
+  const css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  const C = {
+    bgHi: col('--film-bg-hi'), bgLo: col('--film-bg-lo'), ink: col('--film-ink'), aluLo: col('--film-alu-lo'),
+    violet: col('--film-violet'), violetHi: col('--film-violet-hi'), far: col('--film-far')
+  };
+  const hex = h => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+  const RGB = Object.fromEntries(Object.entries(C).map(([k, v]) => [k, hex(v)]));
+  const rgba = (h, a = 1) => { const [r, g, b] = hex(h); return `rgba(${r},${g},${b},${a})`; };
+
+  const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+  const prog = (t, a, b) => clamp((t - a) / (b - a));
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const outCubic = p => 1 - Math.pow(1 - p, 3);
+  const inOut = p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+  const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+
+  const FONT = px => `700 semi-expanded ${px}px "DejaVu Sans", "Liberation Sans", Arial, sans-serif`;
+  const MONO = px => `500 ${px}px "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace`;
+  const WORD = 'OpenFle';
+
+  // Timeline
+  const ORBIT = [.15, 2.6], FLOW0 = .95, FLOW_SPAN = .62, FLOW_DUR = .8, SCAN = [2.5, 3.05], LOCK = [2.98, 3.3];
+
+  // ---------- wordmark geometry (same lettering as the brackets option) ----------
+  let W = null;
+  function measure() {
+    const S = 176;
+    lctx.font = FONT(S);
+    const W1 = lctx.measureText(WORD).width;
+    const capH = lctx.measureText('F').actualBoundingBoxAscent || S * .72;
+    const lm = lctx.measureText('l');
+    let stem = (lm.actualBoundingBoxLeft || 0) + (lm.actualBoundingBoxRight || 0);
+    if (!(stem > 4 && stem < S * .4)) stem = S * .15;
+    const xw = capH * .9, gap = S * .05, total = W1 + gap + xw;
+    const x0 = 800 - total / 2, base = 450 + capH / 2;
+    W = { S, W1, capH, sw: stem * 1.18, x0, base, total, box: { x: x0 + W1 + gap, y: base - capH, w: xw, h: capH } };
+  }
+  function xPolys(b, sw) {
+    return [
+      [[b.x, b.y], [b.x + sw, b.y], [b.x + b.w, b.y + b.h], [b.x + b.w - sw, b.y + b.h]],
+      [[b.x + b.w - sw, b.y], [b.x + b.w, b.y], [b.x + sw, b.y + b.h], [b.x, b.y + b.h]]
+    ];
+  }
+  function drawWord(c, alphaText, alphaX, glow) {
+    const tg = c.createLinearGradient(0, W.base - W.capH, 0, W.base);
+    tg.addColorStop(0, '#FFFFFF'); tg.addColorStop(.55, C.ink); tg.addColorStop(1, C.aluLo);
+    c.save();
+    c.font = FONT(W.S); c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    c.globalAlpha = alphaText; c.fillStyle = tg; c.fillText(WORD, W.x0, W.base);
+    const xg = c.createLinearGradient(0, W.box.y, 0, W.box.y + W.box.h);
+    xg.addColorStop(0, C.violetHi); xg.addColorStop(1, C.violet);
+    c.globalAlpha = alphaX; c.fillStyle = xg;
+    c.shadowColor = rgba(C.violet, .85); c.shadowBlur = glow;
+    for (const p of xPolys(W.box, W.sw)) { c.beginPath(); p.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath(); c.fill(); }
+    c.restore();
+  }
+
+  // ---------- point cloud: sample the wordmark, scatter each point in 3D ----------
+  let PTS = [];
+  function buildCloud() {
+    measure();
+    const m = document.createElement('canvas'); m.width = VW; m.height = VH;
+    const mc = m.getContext('2d', { willReadFrequently: true });
+    mc.fillStyle = '#fff';
+    mc.font = FONT(W.S); mc.textBaseline = 'alphabetic';
+    mc.fillText(WORD, W.x0, W.base);
+    const data = mc.getImageData(0, 0, VW, VH).data;
+    mc.clearRect(0, 0, VW, VH);
+    for (const p of xPolys(W.box, W.sw)) { mc.beginPath(); p.forEach(([x, y], i) => i ? mc.lineTo(x, y) : mc.moveTo(x, y)); mc.closePath(); mc.fill(); }
+    const xdata = mc.getImageData(0, 0, VW, VH).data;
+    PTS = [];
+    const STEP = 4.6;
+    let n = 0;
+    for (let y = W.base - W.capH - 6; y < W.base + W.S * .3; y += STEP) {
+      for (let x = W.x0 - 6; x < W.x0 + W.total + 6; x += STEP) {
+        const jx = x + (hash(x, y) - .5) * 2, jy = y + (hash(y, x) - .5) * 2;
+        const ix = Math.round(jx), iy = Math.round(jy);
+        if (ix < 0 || iy < 0 || ix >= VW || iy >= VH) continue;
+        const k = (iy * VW + ix) * 4 + 3;
+        const inX = xdata[k] > 128, inT = data[k] > 128;
+        if (!inX && !inT) continue;
+        n++;
+        const r1 = hash(n, 1), r2 = hash(n, 2), r3 = hash(n, 3), r4 = hash(n, 4);
+        // start: just in front of the lens, spread far beyond the frame, so each point flies in and lands on the wall
+        const xn = (jx - W.x0) / W.total;
+        PTS.push({
+          tx: jx - 800, ty: jy - 450, x: inX,
+          sx: (jx - 800) * (.85 + .5 * r1) + (r2 - .5) * 520,
+          sy: (jy - 450) * (.85 + .5 * r1) + (r4 - .5) * 340,
+          sz: -(1110 + 210 * r3),
+          t0: .3 + 1.25 * (.5 * xn + .5 * hash(n, 5))
+        });
+      }
+    }
+  }
+
+  // ---------- sizing ----------
+  let scale = 1;
+  function resize() {
+    const r = stage.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(2, Math.round(r.width * dpr)), h = Math.max(2, Math.round(r.height * dpr));
+    canvas.width = layer.width = w; canvas.height = layer.height = h;
+    scale = w / VW;
+  }
+
+  // ---------- frame ----------
+  function render(t) {
+    if (!PTS.length) buildCloud();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'; ctx.shadowBlur = 0;
+    ctx.fillStyle = C.bgLo; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    const g = ctx.createRadialGradient(800, 450, 40, 800, 450, 900);
+    g.addColorStop(0, C.bgHi); g.addColorStop(1, C.bgLo);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, VW, VH);
+
+    // Camera: nearly front-on, settling square to the wall as the points land
+    const o = inOut(prog(t, 0, 2.4));
+    const yaw = lerp(.16, 0, o), pitch = lerp(-.06, 0, o), D = 1400;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const proj = (p, tt) => {
+      const e = outCubic(prog(tt, p.t0, p.t0 + FLOW_DUR));
+      const x = lerp(p.sx, p.tx, e), y = lerp(p.sy, p.ty, e), z = lerp(p.sz, 0, e);
+      const x1 = x * cy + z * sy, z1 = -x * sy + z * cy;
+      const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+      const f = 1400 / Math.max(40, D + z2);
+      return { X: 800 + x1 * f, Y: 450 + y2 * f, f, e };
+    };
+
+    const scanX = lerp(W.x0 - 40, W.x0 + W.total + 40, inOut(prog(t, SCAN[0], SCAN[1])));
+    const scanning = t >= SCAN[0];
+    const lockP = prog(t, LOCK[0], LOCK[1]);
+
+    // Points (additive, so dense regions glow): streaks while in flight, a small flash on landing
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    for (const p of PTS) {
+      if (t < p.t0) continue;
+      const now = proj(p, t);
+      const solid = scanning ? clamp((scanX - p.tx - 800) / 60) : 0;
+      let a = outCubic(prog(t, p.t0, p.t0 + .12)) * (1 - solid);
+      if (a <= .01) continue;
+      const land = p.t0 + FLOW_DUR;
+      const flash = t > land - .05 ? Math.exp(-Math.max(0, t - land + .05) * 9) : 0;
+      const flight = 1 - now.e;
+      const base = p.x ? RGB.violetHi : RGB.ink;
+      const c = base.map((v, i) => lerp(v, RGB.violet[i], flight * (p.x ? .3 : .75)));
+      if (now.f > 1.25) {
+        const prev = proj(p, Math.max(p.t0, t - .028));
+        const w = Math.min(1 + .35 * now.f, 3.2);
+        ctx.strokeStyle = `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${(a * clamp(1.1 / now.f, .035, .7)).toFixed(3)})`;
+        ctx.lineWidth = w;
+        ctx.beginPath(); ctx.moveTo(prev.X, prev.Y); ctx.lineTo(now.X, now.Y); ctx.stroke();
+      } else {
+        const s = 2.3 * now.f * (1 + .9 * flash);
+        const cc = c.map((v, i) => lerp(v, RGB.violetHi[i], flash));
+        a *= .85 + .15 * flash;
+        ctx.fillStyle = `rgba(${cc[0] | 0},${cc[1] | 0},${cc[2] | 0},${a.toFixed(3)})`;
+        ctx.fillRect(now.X - s / 2, now.Y - s / 2, s, s);
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    // Solid letters revealed behind the scan line
+    if (scanning) {
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.clearRect(0, 0, layer.width, layer.height);
+      lctx.setTransform(scale, 0, 0, scale, 0, 0);
+      const glow = lockP > 0 ? lerp(60, 22, outCubic(lockP)) : 0;
+      drawWord(lctx, 1, outCubic(lockP), glow);
+      // X before lock is shown as bright scanned metal; at lock it turns violet
+      if (lockP < 1) {
+        lctx.save();
+        lctx.globalAlpha = 1 - outCubic(lockP);
+        lctx.fillStyle = C.ink;
+        for (const p of xPolys(W.box, W.sw)) { lctx.beginPath(); p.forEach(([x, y], i) => i ? lctx.lineTo(x, y) : lctx.moveTo(x, y)); lctx.closePath(); lctx.fill(); }
+        lctx.restore();
+      }
+      lctx.save();
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.globalCompositeOperation = 'destination-in';
+      const edge = scanX * scale;
+      const mg = lctx.createLinearGradient(edge - 60 * scale, 0, edge, 0);
+      mg.addColorStop(0, 'rgba(0,0,0,1)'); mg.addColorStop(1, 'rgba(0,0,0,0)');
+      lctx.fillStyle = mg; lctx.fillRect(0, 0, layer.width, layer.height);
+      lctx.restore();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(layer, 0, 0);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    }
+
+    // Scan line
+    const sl = prog(t, SCAN[0] - .05, SCAN[1] + .12);
+    if (sl > 0 && sl < 1) {
+      const a = Math.sin(Math.PI * sl);
+      const top = W.base - W.capH - 70, bot = W.base + 70;
+      const trail = ctx.createLinearGradient(scanX - 90, 0, scanX, 0);
+      trail.addColorStop(0, rgba(C.violet, 0)); trail.addColorStop(1, rgba(C.violet, .22 * a));
+      ctx.fillStyle = trail; ctx.fillRect(scanX - 90, top, 90, bot - top);
+      ctx.save();
+      ctx.shadowColor = C.violet; ctx.shadowBlur = 18;
+      ctx.strokeStyle = rgba(C.violetHi, .95 * a); ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(scanX, top); ctx.lineTo(scanX, bot); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = rgba(C.violetHi, a);
+      for (const yy of [top, bot]) ctx.fillRect(scanX - 7, yy - 1.5, 14, 3);
+    }
+
+    // Camera HUD: viewfinder corners, point count, frame counter
+    const hud = outCubic(prog(t, .08, .45)) * (1 - prog(t, 3.25, 3.7));
+    if (hud > 0) {
+      ctx.save();
+      ctx.globalAlpha = hud;
+      ctx.strokeStyle = rgba(C.ink, .38); ctx.lineWidth = 2;
+      const m = 64, L = 46;
+      for (const [x, y, dx, dy] of [[m, m, 1, 1], [VW - m, m, -1, 1], [m, VH - m, 1, -1], [VW - m, VH - m, -1, -1]]) {
+        ctx.beginPath(); ctx.moveTo(x, y + dy * L); ctx.lineTo(x, y); ctx.lineTo(x + dx * L, y); ctx.stroke();
+      }
+      // centre reticle while orbiting
+      ctx.globalAlpha = hud * (1 - prog(t, .9, 1.4));
+      ctx.beginPath(); ctx.arc(800, 450, 26, 0, 7); ctx.moveTo(800 - 40, 450); ctx.lineTo(800 - 30, 450); ctx.moveTo(800 + 30, 450); ctx.lineTo(800 + 40, 450);
+      ctx.moveTo(800, 410); ctx.lineTo(800, 420); ctx.moveTo(800, 480); ctx.lineTo(800, 490); ctx.stroke();
+      ctx.globalAlpha = hud;
+      ctx.font = MONO(17); ctx.textBaseline = 'top'; ctx.fillStyle = rgba(C.ink, .55);
+      const shown = PTS.reduce((n, p) => n + (t >= p.t0 + FLOW_DUR ? 1 : 0), 0);
+      ctx.textAlign = 'left';
+      ctx.fillText(`DEPTH  ${String(shown).padStart(4, '0')} PTS`, m + 18, m + 14);
+      const match = t >= LOCK[0] ? 'MATCH  OpenFleX' : t >= SCAN[0] ? 'SCANNING…' : t >= .3 ? 'PROJECTING' : 'ACQUIRING';
+      ctx.fillStyle = t >= LOCK[0] ? rgba(C.violetHi, .9) : rgba(C.ink, .55);
+      ctx.fillText(match, m + 18, m + 40);
+      ctx.textAlign = 'right'; ctx.fillStyle = rgba(C.ink, .55);
+      ctx.fillText(`F ${String(Math.floor(t * FPS)).padStart(3, '0')}`, VW - m - 18, m + 14);
+      ctx.fillText(`YAW ${(yaw * 57.2958).toFixed(1).padStart(5, ' ')}°`, VW - m - 18, m + 40);
+      ctx.restore();
+    }
+  }
+
+  // ---------- player ----------
+  let t = 0, playing = false, last = null;
+  const fmt = s => {
+    const f = Math.round(s * FPS), ff = f % FPS, ss = Math.floor(f / FPS) % 60, mm = Math.floor(f / FPS / 60);
+    return [mm, ss, ff].map(v => String(v).padStart(2, '0')).join(':');
+  };
+  const sync = () => {
+    playBtn.textContent = playing ? 'Pause' : 'Play';
+    scrub.value = t;
+    tc.textContent = `${fmt(t)} / ${fmt(T)}`;
+  };
+  function finishAnimation() {
+    if (window.__openflexAnimationFinished) return;
+    window.__openflexAnimationFinished = true;
+    document.dispatchEvent(new Event('openflex-animation-finished'));
+  }
+  function tick(now) {
+    if (!playing) return;
+    if (last == null) last = now;
+    t += Math.min(.1, (now - last) / 1000);
+    last = now;
+    if (t >= T) {
+      if (loopBox.checked) t %= T;
+      else { t = T; playing = false; finishAnimation(); }
+    }
+    render(t); sync();
+    if (playing) requestAnimationFrame(tick);
+  }
+  function play() { if (t >= T) t = 0; playing = true; last = null; sync(); requestAnimationFrame(tick); }
+  function pause() { playing = false; sync(); }
+
+  playBtn.addEventListener('click', () => playing ? pause() : play());
+  $('#replay').addEventListener('click', () => { t = 0; render(0); play(); });
+  scrub.addEventListener('input', () => { playing = false; t = +scrub.value; render(t); sync(); });
+  document.addEventListener('keydown', ev => {
+    if (ev.code !== 'Space') return;
+    const tag = (ev.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'button') return;
+    ev.preventDefault(); playing ? pause() : play();
+  });
+  if (document.fullscreenEnabled && frameEl.requestFullscreen) {
+    fsBtn.addEventListener('click', () => {
+      const p = document.fullscreenElement ? document.exitFullscreen() : frameEl.requestFullscreen();
+      if (p && p.catch) p.catch(() => {});
+    });
+  } else fsBtn.hidden = true;
+
+  const onResize = () => { resize(); render(t); };
+  if ('ResizeObserver' in window) new ResizeObserver(onResize).observe(stage);
+  else addEventListener('resize', onResize);
+
+  window.__ofx = { T, render: tt => { resize(); render(tt); } };
+
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const fontsReady = Promise.race([
+    document.fonts ? Promise.all([document.fonts.load(FONT(100)), document.fonts.load(MONO(16))]) : Promise.resolve(),
+    new Promise(res => setTimeout(res, 1500))
+  ]).catch(() => {});
+
+  window.__openflexAnimationFinished = false;
+  resize(); render(0); sync();
+  fontsReady.then(() => {
+    PTS = []; resize();
+    if (reduce) { t = T; render(t); sync(); finishAnimation(); }
+    else play();
+  });
+})();
+</script>
